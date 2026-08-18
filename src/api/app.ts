@@ -1,5 +1,6 @@
 import express from "express";
 import { pool } from "../db/pool.js";
+import { workflowsRouter } from "./routes/workflows.js";
 
 export function createApp() {
   const app = express();
@@ -9,6 +10,8 @@ export function createApp() {
     await pool.query("SELECT 1");
     res.json({ status: "ok" });
   });
+
+  app.use("/workflows", workflowsRouter);
 
   app.use(
     (
