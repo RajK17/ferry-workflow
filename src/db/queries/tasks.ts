@@ -1,0 +1,112 @@
+import { LEASE_SECONDS } from "../../core/states.js";
+import { pool } from "../pool.js";
+
+export type ClaimedTask = {
+  id: number;
+  workflowId: number;
+  name: string;
+  attempts: number;
+};
+
+type ClaimRow = {
+  id: string;
+  workflow_id: string;
+  name: string;
+  attempts: number;
+};
+
+function asTask(row: ClaimRow): ClaimedTask {
+  return {
+    id: Number(row.id),
+    workflowId: Number(row.workflow_id),
+    name: row.name,
+    attempts: row.attempts,
+  };
+}
+
+export async function claimTask(
+  workerId: string,
+  leaseSeconds: number = LEASE_SECONDS,
+): Promise<ClaimedTask | null> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query<ClaimRow>(
+      `UPDATE task
+       SET status = 'running',
+           locked_by = $1,
+           locked_until = now() + ($2 || ' seconds')::interval,
+           attempts = attempts + 1
+       WHERE id = (
+         SELECT t.id
+         FROM task t
+         WHERE t.status = 'pending'
+           AND t.run_at <= now()
+         ORDER BY t.run_at, t.id
+         FOR UPDATE OF t SKIP LOCKED
+         LIMIT 1
+       )
+       RETURNING id, workflow_id, name, attempts`,
+      [workerId, String(leaseSeconds)],
+    );
+    const task = rows[0];
+    if (!task) {
+      await client.query("COMMIT");
+      return null;
+    }
+
+    await client.query(
+      `UPDATE workflows
+       SET status = 'running'
+       WHERE id = $1 AND status = 'pending'`,
+      [task.workflow_id],
+    );
+    await client.query("COMMIT");
+    return asTask(task);
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function completeTask(
+  taskId: number,
+  workerId: string,
+  attempts: number,
+): Promise<boolean> {
+  const { rows } = await pool.query<{ workflow_id: string }>(
+    `UPDATE task
+     SET status = 'done',
+         locked_by = NULL,
+         locked_until = NULL
+     WHERE id = $1
+       AND status = 'running'
+       AND locked_by = $2
+       AND attempts = $3
+     RETURNING workflow_id`,
+    [taskId, workerId, attempts],
+  );
+  const row = rows[0];
+  if (!row) return false;
+  await refreshWorkflowStatus(Number(row.workflow_id));
+  return true;
+}
+
+async function refreshWorkflowStatus(workflowId: number): Promise<void> {
+  await pool.query(
+    `UPDATE workflows
+     SET status = CASE
+       WHEN NOT EXISTS (
+         SELECT 1 FROM task WHERE workflow_id = $1 AND status <> 'done'
+       ) THEN 'done'
+       WHEN NOT EXISTS (
+         SELECT 1 FROM task WHERE workflow_id = $1 AND status IN ('pending', 'running')
+       ) THEN 'failed'
+       ELSE status
+     END
+     WHERE id = $1`,
+    [workflowId],
+  );
+}
