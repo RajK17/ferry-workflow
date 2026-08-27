@@ -4,6 +4,7 @@ import { pool } from "../pool.js";
 export type ClaimedTask = {
   id: number;
   workflowId: number;
+  key: string;
   name: string;
   attempts: number;
 };
@@ -11,6 +12,7 @@ export type ClaimedTask = {
 type ClaimRow = {
   id: string;
   workflow_id: string;
+  key: string;
   name: string;
   attempts: number;
 };
@@ -19,6 +21,7 @@ function asTask(row: ClaimRow): ClaimedTask {
   return {
     id: Number(row.id),
     workflowId: Number(row.workflow_id),
+    key: row.key,
     name: row.name,
     attempts: row.attempts,
   };
@@ -42,11 +45,18 @@ export async function claimTask(
          FROM task t
          WHERE t.status = 'pending'
            AND t.run_at <= now()
+           AND NOT EXISTS (
+             SELECT 1
+             FROM task_dependencies d
+             JOIN task parent ON parent.id = d.depends_on_id
+             WHERE d.task_id = t.id
+               AND parent.status <> 'done'
+           )
          ORDER BY t.run_at, t.id
          FOR UPDATE OF t SKIP LOCKED
          LIMIT 1
        )
-       RETURNING id, workflow_id, name, attempts`,
+       RETURNING id, workflow_id, key, name, attempts`,
       [workerId, String(leaseSeconds)],
     );
     const task = rows[0];
@@ -95,6 +105,31 @@ export async function completeTask(
 }
 
 async function refreshWorkflowStatus(workflowId: number): Promise<void> {
+  await pool.query(
+    `WITH RECURSIVE blocked AS (
+       SELECT child.id
+       FROM task child
+       JOIN task_dependencies d ON d.task_id = child.id
+       JOIN task parent ON parent.id = d.depends_on_id
+       WHERE child.workflow_id = $1
+         AND child.status = 'pending'
+         AND parent.status = 'failed'
+       UNION
+       SELECT child.id
+       FROM task child
+       JOIN task_dependencies d ON d.task_id = child.id
+       JOIN blocked ON blocked.id = d.depends_on_id
+       WHERE child.workflow_id = $1
+         AND child.status = 'pending'
+     )
+     UPDATE task
+     SET status = 'failed',
+         locked_by = NULL,
+         locked_until = NULL
+     WHERE id IN (SELECT id FROM blocked)`,
+    [workflowId],
+  );
+
   await pool.query(
     `UPDATE workflows
      SET status = CASE
