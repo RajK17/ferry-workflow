@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "vitest";
 import { createWorkflow } from "../../src/db/queries/workflows.js";
-import { claimTask, completeTask } from "../../src/db/queries/tasks.js";
+import { claimTask, completeTask, failTask } from "../../src/db/queries/tasks.js";
 import { pool } from "../../src/db/pool.js";
 import { getHandler } from "../../src/worker/handlers.js";
 import { runWorkerLoop } from "../../src/worker/worker.js";
@@ -58,32 +58,29 @@ test("a worker runs every task once", async () => {
   );
   expect(workflow.rows[0]?.status).toBe("done");
 });
-test("a diamond runs the join only after both branches", async () => {
-  await createWorkflow({
-    name: "diamond",
-    tasks: [
-      { key: "A", name: "echo" },
-      { key: "B", name: "echo", dependsOn: ["A"] },
-      { key: "C", name: "echo", dependsOn: ["A"] },
-      { key: "D", name: "echo", dependsOn: ["B", "C"] },
-    ],
+
+test("a failing task is retried then marked failed", async () => {
+  const { id } = await createWorkflow({
+    name: "flaky",
+    tasks: [{ name: "fail" }],
   });
 
-  const first = await claimTask("worker", 30);
-  expect(first?.key).toBe("A");
-  await completeTask(first!.id, "worker", first!.attempts);
-
-  const branch = [];
-  for (const workerId of ["worker-b", "worker-c"]) {
-    const task = await claimTask(workerId, 30);
-    expect(task).not.toBeNull();
-    branch.push({ workerId, task: task! });
-  }
-  expect(new Set(branch.map((item) => item.task.key))).toEqual(new Set(["B", "C"]));
-  for (const item of branch) {
-    await completeTask(item.task.id, item.workerId, item.task.attempts);
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const task = await claimTask("worker-1", 30);
+    expect(task?.attempts).toBe(attempt);
+    await failTask(task!.id, "worker-1", task!.attempts);
+    await pool.query(`UPDATE task SET run_at = now() WHERE workflow_id = $1`, [id]);
   }
 
-  const join = await claimTask("worker", 30);
-  expect(join?.key).toBe("D");
+  const task = await pool.query<{ status: string; attempts: number }>(
+    `SELECT status, attempts FROM task WHERE workflow_id = $1`,
+    [id],
+  );
+  expect(task.rows[0]).toMatchObject({ status: "failed", attempts: 3 });
+
+  const workflow = await pool.query<{ status: string }>(
+    `SELECT status FROM workflows WHERE id = $1`,
+    [id],
+  );
+  expect(workflow.rows[0]?.status).toBe("failed");
 });

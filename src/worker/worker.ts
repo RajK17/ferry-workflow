@@ -1,4 +1,4 @@
-import { claimTask, completeTask } from "../db/queries/tasks.js";
+import { claimTask, completeTask, failTask } from "../db/queries/tasks.js";
 import { getHandler } from "./handlers.js";
 
 const POLL_MS = 500;
@@ -30,11 +30,16 @@ export async function runWorkerLoop(options: WorkerLoopOptions): Promise<void> {
         taskId: task.id,
         workflowId: task.workflowId,
         workerId: options.workerId,
+        key: task.key,
       });
       const ok = await completeTask(task.id, options.workerId, task.attempts);
       if (!ok) {
         console.warn(`completeTask did not update task ${task.id} (lost lease?)`);
       }
+    } catch (err) {
+      console.error(`task ${task.id} failed`, err);
+      const message = err instanceof Error ? err.message : String(err);
+      await failTask(task.id, options.workerId, task.attempts, message);
     } finally {
       finished += 1;
     }

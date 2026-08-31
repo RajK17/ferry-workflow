@@ -1,4 +1,5 @@
-import { LEASE_SECONDS } from "../../core/states.js";
+import { backoffMs } from "../../core/backoff.js";
+import { LEASE_SECONDS, MAX_ATTEMPTS } from "../../core/states.js";
 import { pool } from "../pool.js";
 
 export type ClaimedTask = {
@@ -97,6 +98,35 @@ export async function completeTask(
        AND attempts = $3
      RETURNING workflow_id`,
     [taskId, workerId, attempts],
+  );
+  const row = rows[0];
+  if (!row) return false;
+  await refreshWorkflowStatus(Number(row.workflow_id));
+  return true;
+}
+
+export async function failTask(
+  taskId: number,
+  workerId: string,
+  attempts: number,
+  error?: string,
+): Promise<boolean> {
+  const delayMs = backoffMs(attempts);
+  const { rows } = await pool.query<{ workflow_id: string }>(
+    `UPDATE task
+     SET status = CASE WHEN attempts >= $4 THEN 'failed' ELSE 'pending' END,
+         run_at = CASE
+           WHEN attempts >= $4 THEN run_at
+           ELSE now() + ($5 || ' milliseconds')::interval
+         END,
+         locked_by = NULL,
+         locked_until = NULL
+     WHERE id = $1
+       AND status = 'running'
+       AND locked_by = $2
+       AND attempts = $3
+     RETURNING workflow_id`,
+    [taskId, workerId, attempts, MAX_ATTEMPTS, String(delayMs)],
   );
   const row = rows[0];
   if (!row) return false;
