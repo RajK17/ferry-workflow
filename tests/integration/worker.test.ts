@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "vitest";
 import { createWorkflow } from "../../src/db/queries/workflows.js";
-import { claimTask, completeTask, failTask } from "../../src/db/queries/tasks.js";
+import { claimTask, completeTask, failTask, requeueExpired } from "../../src/db/queries/tasks.js";
 import { pool } from "../../src/db/pool.js";
 import { getHandler } from "../../src/worker/handlers.js";
 import { runWorkerLoop } from "../../src/worker/worker.js";
@@ -83,4 +83,23 @@ test("a failing task is retried then marked failed", async () => {
     [id],
   );
   expect(workflow.rows[0]?.status).toBe("failed");
+});
+
+test("the reaper returns an expired lease to the queue", async () => {
+  await createWorkflow({
+    name: "crash",
+    tasks: [{ name: "echo" }],
+  });
+
+  const task = await claimTask("worker-dead", 30);
+  expect(task).not.toBeNull();
+
+  await pool.query(`UPDATE task SET locked_until = now() - interval '1 second' WHERE id = $1`, [
+    task!.id,
+  ]);
+  expect(await requeueExpired()).toBe(1);
+
+  const again = await claimTask("worker-live", 30);
+  expect(again?.id).toBe(task!.id);
+  expect(again?.attempts).toBe(2);
 });

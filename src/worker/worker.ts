@@ -1,5 +1,6 @@
 import { claimTask, completeTask, failTask } from "../db/queries/tasks.js";
 import { getHandler } from "./handlers.js";
+import { startHeartbeat } from "./heartbeat.js";
 
 const POLL_MS = 500;
 
@@ -25,6 +26,7 @@ export async function runWorkerLoop(options: WorkerLoopOptions): Promise<void> {
       continue;
     }
 
+    const stopHeartbeat = startHeartbeat(task, options.workerId, options.leaseSeconds);
     try {
       await getHandler(task.name)({
         taskId: task.id,
@@ -41,6 +43,7 @@ export async function runWorkerLoop(options: WorkerLoopOptions): Promise<void> {
       const message = err instanceof Error ? err.message : String(err);
       await failTask(task.id, options.workerId, task.attempts, message);
     } finally {
+      stopHeartbeat();
       finished += 1;
     }
 

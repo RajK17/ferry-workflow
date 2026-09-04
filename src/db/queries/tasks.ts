@@ -134,6 +134,44 @@ export async function failTask(
   return true;
 }
 
+export async function extendLease(
+  taskId: number,
+  workerId: string,
+  attempts: number,
+  leaseSeconds: number = LEASE_SECONDS,
+): Promise<boolean> {
+  const result = await pool.query(
+    `UPDATE task
+     SET locked_until = now() + ($4 || ' seconds')::interval
+     WHERE id = $1
+       AND status = 'running'
+       AND locked_by = $2
+       AND attempts = $3`,
+    [taskId, workerId, attempts, String(leaseSeconds)],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+export async function requeueExpired(): Promise<number> {
+  const { rows } = await pool.query<{ workflow_id: string }>(
+    `UPDATE task
+     SET status = CASE WHEN attempts >= $1 THEN 'failed' ELSE 'pending' END,
+         locked_by = NULL,
+         locked_until = NULL,
+         run_at = now()
+     WHERE status = 'running'
+       AND locked_until < now()
+     RETURNING workflow_id`,
+    [MAX_ATTEMPTS],
+  );
+
+  const workflowIds = [...new Set(rows.map((row) => Number(row.workflow_id)))];
+  for (const workflowId of workflowIds) {
+    await refreshWorkflowStatus(workflowId);
+  }
+  return rows.length;
+}
+
 async function refreshWorkflowStatus(workflowId: number): Promise<void> {
   await pool.query(
     `WITH RECURSIVE blocked AS (
