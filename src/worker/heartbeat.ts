@@ -13,6 +13,6 @@ export function startHeartbeat(
       if (!ok) clearInterval(timer);
     });
   }, intervalMs);
-  timer.unref();
+  timer.unref(); // let vitest exit when the worker loop stops
   return () => clearInterval(timer);
 }
