@@ -8,6 +8,7 @@ export type ClaimedTask = {
   key: string;
   name: string;
   attempts: number;
+  timeoutMs: number;
 };
 
 type ClaimRow = {
@@ -16,6 +17,7 @@ type ClaimRow = {
   key: string;
   name: string;
   attempts: number;
+  timeout_ms: number;
 };
 
 function asTask(row: ClaimRow): ClaimedTask {
@@ -25,6 +27,7 @@ function asTask(row: ClaimRow): ClaimedTask {
     key: row.key,
     name: row.name,
     attempts: row.attempts,
+    timeoutMs: row.timeout_ms,
   };
 }
 
@@ -57,7 +60,7 @@ export async function claimTask(
          FOR UPDATE OF t SKIP LOCKED
          LIMIT 1
        )
-       RETURNING id, workflow_id, key, name, attempts`,
+       RETURNING id, workflow_id, key, name, attempts, timeout_ms`,
       [workerId, String(leaseSeconds)],
     );
     const task = rows[0];
@@ -71,6 +74,11 @@ export async function claimTask(
        SET status = 'running'
        WHERE id = $1 AND status = 'pending'`,
       [task.workflow_id],
+    );
+    await client.query(
+      `INSERT INTO task_attempts (task_id, attempt, worker_id)
+       VALUES ($1, $2, $3)`,
+      [task.id, task.attempts, workerId],
     );
     await client.query("COMMIT");
     return asTask(task);
@@ -88,15 +96,27 @@ export async function completeTask(
   attempts: number,
 ): Promise<boolean> {
   const { rows } = await pool.query<{ workflow_id: string }>(
-    `UPDATE task
-     SET status = 'done',
-         locked_by = NULL,
-         locked_until = NULL
-     WHERE id = $1
-       AND status = 'running'
-       AND locked_by = $2
-       AND attempts = $3
-     RETURNING workflow_id`,
+    `WITH finished AS (
+       UPDATE task
+       SET status = 'done',
+           locked_by = NULL,
+           locked_until = NULL
+       WHERE id = $1
+         AND status = 'running'
+         AND locked_by = $2
+         AND attempts = $3
+       RETURNING id, workflow_id, attempts
+     ),
+     recorded AS (
+       UPDATE task_attempts
+       SET finished_at = now(),
+           outcome = 'succeeded'
+       FROM finished
+       WHERE task_attempts.task_id = finished.id
+         AND task_attempts.attempt = finished.attempts
+         AND task_attempts.finished_at IS NULL
+     )
+     SELECT workflow_id FROM finished`,
     [taskId, workerId, attempts],
   );
   const row = rows[0];
@@ -113,20 +133,33 @@ export async function failTask(
 ): Promise<boolean> {
   const delayMs = backoffMs(attempts);
   const { rows } = await pool.query<{ workflow_id: string }>(
-    `UPDATE task
-     SET status = CASE WHEN attempts >= $4 THEN 'failed' ELSE 'pending' END,
-         run_at = CASE
-           WHEN attempts >= $4 THEN run_at
-           ELSE now() + ($5 || ' milliseconds')::interval
-         END,
-         locked_by = NULL,
-         locked_until = NULL
-     WHERE id = $1
-       AND status = 'running'
-       AND locked_by = $2
-       AND attempts = $3
-     RETURNING workflow_id`,
-    [taskId, workerId, attempts, MAX_ATTEMPTS, String(delayMs)],
+    `WITH finished AS (
+       UPDATE task
+       SET status = CASE WHEN attempts >= $4 THEN 'failed' ELSE 'pending' END,
+           run_at = CASE
+             WHEN attempts >= $4 THEN run_at
+             ELSE now() + ($5 || ' milliseconds')::interval
+           END,
+           locked_by = NULL,
+           locked_until = NULL
+       WHERE id = $1
+         AND status = 'running'
+         AND locked_by = $2
+         AND attempts = $3
+       RETURNING id, workflow_id, attempts
+     ),
+     recorded AS (
+       UPDATE task_attempts
+       SET finished_at = now(),
+           outcome = 'failed',
+           error = $5
+       FROM finished
+       WHERE task_attempts.task_id = finished.id
+         AND task_attempts.attempt = finished.attempts
+         AND task_attempts.finished_at IS NULL
+     )
+     SELECT workflow_id FROM finished`,
+    [taskId, workerId, attempts, MAX_ATTEMPTS, String(delayMs), error ?? null],
   );
   const row = rows[0];
   if (!row) return false;
@@ -154,14 +187,27 @@ export async function extendLease(
 
 export async function requeueExpired(): Promise<number> {
   const { rows } = await pool.query<{ workflow_id: string }>(
-    `UPDATE task
-     SET status = CASE WHEN attempts >= $1 THEN 'failed' ELSE 'pending' END,
-         locked_by = NULL,
-         locked_until = NULL,
-         run_at = now()
-     WHERE status = 'running'
-       AND locked_until < now()
-     RETURNING workflow_id`,
+    `WITH expired AS (
+       UPDATE task
+       SET status = CASE WHEN attempts >= $1 THEN 'failed' ELSE 'pending' END,
+           locked_by = NULL,
+           locked_until = NULL,
+           run_at = now()
+       WHERE status = 'running'
+         AND locked_until < now()
+       RETURNING id, workflow_id, attempts
+     ),
+     recorded AS (
+       UPDATE task_attempts
+       SET finished_at = now(),
+           outcome = 'expired',
+           error = 'lease expired'
+       FROM expired
+       WHERE task_attempts.task_id = expired.id
+         AND task_attempts.attempt = expired.attempts
+         AND task_attempts.finished_at IS NULL
+     )
+     SELECT workflow_id FROM expired`,
     [MAX_ATTEMPTS],
   );
 

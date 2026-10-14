@@ -2,7 +2,8 @@ export type TaskContext = {
   taskId: number;
   workflowId: number;
   workerId: string;
-  key: string;
+  idempotencyKey: string;
+  signal: AbortSignal;
 };
 
 export type TaskHandler = (ctx: TaskContext) => Promise<void>;
@@ -15,9 +16,30 @@ const fail: TaskHandler = async () => {
   throw new Error("fail handler");
 };
 
+const SLEEP_MS = 10_000;
+
+const sleep: TaskHandler = async (ctx) => {
+  await new Promise<void>((resolve, reject) => {
+    if (ctx.signal.aborted) {
+      reject(new Error("task timed out"));
+      return;
+    }
+    const timer = setTimeout(resolve, SLEEP_MS);
+    ctx.signal.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        reject(new Error("task timed out"));
+      },
+      { once: true },
+    );
+  });
+};
+
 const handlers: Record<string, TaskHandler> = {
   echo,
   fail,
+  sleep,
 };
 
 export function getHandler(taskName: string): TaskHandler {

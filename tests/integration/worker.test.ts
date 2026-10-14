@@ -103,3 +103,106 @@ test("the reaper returns an expired lease to the queue", async () => {
   expect(again?.id).toBe(task!.id);
   expect(again?.attempts).toBe(2);
 });
+
+test("a diamond runs the join only after both branches", async () => {
+  await createWorkflow({
+    name: "diamond",
+    tasks: [
+      { key: "A", name: "echo" },
+      { key: "B", name: "echo", dependsOn: ["A"] },
+      { key: "C", name: "echo", dependsOn: ["A"] },
+      { key: "D", name: "echo", dependsOn: ["B", "C"] },
+    ],
+  });
+
+  const first = await claimTask("worker", 30);
+  expect(first?.key).toBe("A");
+  await completeTask(first!.id, "worker", first!.attempts);
+
+  const branch = [];
+  for (const workerId of ["worker-b", "worker-c"]) {
+    const task = await claimTask(workerId, 30);
+    expect(task).not.toBeNull();
+    branch.push({ workerId, task: task! });
+  }
+  expect(new Set(branch.map((item) => item.task.key))).toEqual(new Set(["B", "C"]));
+  for (const item of branch) {
+    await completeTask(item.task.id, item.workerId, item.task.attempts);
+  }
+
+  const join = await claimTask("worker", 30);
+  expect(join?.key).toBe("D");
+});
+
+test("a failed task fails the tasks that depend on it", async () => {
+  const { id } = await createWorkflow({
+    name: "blocked",
+    tasks: [
+      { key: "A", name: "fail" },
+      { key: "B", name: "echo", dependsOn: ["A"] },
+    ],
+  });
+
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const task = await claimTask("worker-1", 30);
+    expect(task?.key).toBe("A");
+    await failTask(task!.id, "worker-1", task!.attempts);
+    await pool.query(`UPDATE task SET run_at = now() WHERE workflow_id = $1 AND key = 'A'`, [id]);
+  }
+
+  const rows = await pool.query<{ key: string; status: string }>(
+    `SELECT key, status FROM task WHERE workflow_id = $1 ORDER BY key`,
+    [id],
+  );
+  expect(rows.rows).toEqual([
+    { key: "A", status: "failed" },
+    { key: "B", status: "failed" },
+  ]);
+});
+
+test("a task that exceeds its timeout is scheduled for retry", async () => {
+  const { id } = await createWorkflow({
+    name: "slow",
+    tasks: [{ name: "sleep", timeoutMs: 50 }],
+  });
+
+  await runWorkerLoop({
+    workerId: "worker-1",
+    exitWhenIdle: true,
+    maxTasks: 1,
+    leaseSeconds: 30,
+  });
+
+  const row = await pool.query<{ status: string; attempts: number }>(
+    `SELECT status, attempts FROM task WHERE workflow_id = $1`,
+    [id],
+  );
+  expect(row.rows[0]).toMatchObject({ status: "pending", attempts: 1 });
+});
+
+test("each claim records an attempt and the outcome", async () => {
+  const { id } = await createWorkflow({
+    name: "history",
+    tasks: [{ name: "echo" }, { name: "fail" }],
+  });
+
+  const echo = await claimTask("worker-1", 30);
+  expect(echo?.name).toBe("echo");
+  await completeTask(echo!.id, "worker-1", echo!.attempts);
+
+  const failed = await claimTask("worker-1", 30);
+  expect(failed?.name).toBe("fail");
+  await failTask(failed!.id, "worker-1", failed!.attempts, "fail handler");
+
+  const attempts = await pool.query<{ attempt: number; outcome: string; error: string | null }>(
+    `SELECT attempt, outcome, error
+     FROM task_attempts
+     WHERE task_id IN (SELECT id FROM task WHERE workflow_id = $1)
+     ORDER BY task_id, attempt`,
+    [id],
+  );
+  expect(attempts.rows).toEqual([
+    { attempt: 1, outcome: "succeeded", error: null },
+    { attempt: 1, outcome: "failed", error: "fail handler" },
+  ]);
+});

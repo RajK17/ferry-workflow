@@ -27,13 +27,17 @@ export async function runWorkerLoop(options: WorkerLoopOptions): Promise<void> {
     }
 
     const stopHeartbeat = startHeartbeat(task, options.workerId, options.leaseSeconds);
+    const controller = new AbortController();
     try {
-      await getHandler(task.name)({
-        taskId: task.id,
-        workflowId: task.workflowId,
-        workerId: options.workerId,
-        key: task.key,
-      });
+      await runWithTimeout(task.timeoutMs, controller, () =>
+        getHandler(task.name)({
+          taskId: task.id,
+          workflowId: task.workflowId,
+          workerId: options.workerId,
+          idempotencyKey: `${task.workflowId}:${task.key}`,
+          signal: controller.signal,
+        }),
+      );
       const ok = await completeTask(task.id, options.workerId, task.attempts);
       if (!ok) {
         console.warn(`completeTask did not update task ${task.id} (lost lease?)`);
@@ -49,4 +53,28 @@ export async function runWorkerLoop(options: WorkerLoopOptions): Promise<void> {
 
     if (options.maxTasks !== undefined && finished >= options.maxTasks) return;
   }
+}
+
+function runWithTimeout(
+  timeoutMs: number,
+  controller: AbortController,
+  run: () => Promise<void>,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error(`timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    run().then(
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      (err: unknown) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }
