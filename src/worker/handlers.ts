@@ -1,3 +1,5 @@
+import { recordSentEmail } from "../db/queries/effects.js";
+
 export type TaskContext = {
   taskId: number;
   workflowId: number;
@@ -36,10 +38,15 @@ const sleep: TaskHandler = async (ctx) => {
   });
 };
 
+const sendEmail: TaskHandler = async (ctx) => {
+  await recordSentEmail(ctx.idempotencyKey, ctx.taskId, ctx.idempotencyKey);
+};
+
 const handlers: Record<string, TaskHandler> = {
   echo,
   fail,
   sleep,
+  "send-email": sendEmail,
 };
 
 export function getHandler(taskName: string): TaskHandler {

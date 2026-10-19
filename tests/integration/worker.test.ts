@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "vitest";
+import { idempotencyKey } from "../../src/db/queries/effects.js";
 import { createWorkflow } from "../../src/db/queries/workflows.js";
 import { claimTask, completeTask, failTask, requeueExpired } from "../../src/db/queries/tasks.js";
 import { pool } from "../../src/db/pool.js";
@@ -205,4 +206,45 @@ test("each claim records an attempt and the outcome", async () => {
     { attempt: 1, outcome: "succeeded", error: null },
     { attempt: 1, outcome: "failed", error: "fail handler" },
   ]);
+});
+
+test("sending the same email twice stores one row", async () => {
+  const created = await createWorkflow({
+    name: "mail",
+    tasks: [{ key: "welcome", name: "send-email" }],
+  });
+
+  const first = await claimTask("worker-a", 30);
+  expect(first).not.toBeNull();
+  const key = idempotencyKey(created.id, first!.key);
+  const send = getHandler("send-email");
+  await send({
+    taskId: first!.id,
+    workflowId: first!.workflowId,
+    workerId: "worker-a",
+    idempotencyKey: key,
+    signal: AbortSignal.timeout(1000),
+  });
+
+  await pool.query(`UPDATE task SET locked_until = now() - interval '1 second' WHERE id = $1`, [
+    first!.id,
+  ]);
+  expect(await requeueExpired()).toBe(1);
+
+  const second = await claimTask("worker-b", 30);
+  expect(second?.id).toBe(first!.id);
+  await send({
+    taskId: second!.id,
+    workflowId: second!.workflowId,
+    workerId: "worker-b",
+    idempotencyKey: idempotencyKey(second!.workflowId, second!.key),
+    signal: AbortSignal.timeout(1000),
+  });
+  await completeTask(second!.id, "worker-b", second!.attempts);
+
+  const emails = await pool.query<{ count: string }>(
+    `SELECT count(*)::text AS count FROM sent_emails WHERE idempotency_key = $1`,
+    [key],
+  );
+  expect(emails.rows[0]?.count).toBe("1");
 });

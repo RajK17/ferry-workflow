@@ -1,3 +1,4 @@
+import { idempotencyKey } from "../db/queries/effects.js";
 import { claimTask, completeTask, failTask } from "../db/queries/tasks.js";
 import { getHandler } from "./handlers.js";
 import { startHeartbeat } from "./heartbeat.js";
@@ -34,7 +35,7 @@ export async function runWorkerLoop(options: WorkerLoopOptions): Promise<void> {
           taskId: task.id,
           workflowId: task.workflowId,
           workerId: options.workerId,
-          idempotencyKey: `${task.workflowId}:${task.key}`,
+          idempotencyKey: idempotencyKey(task.workflowId, task.key),
           signal: controller.signal,
         }),
       );
