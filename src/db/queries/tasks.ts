@@ -135,10 +135,10 @@ export async function failTask(
   const { rows } = await pool.query<{ workflow_id: string }>(
     `WITH finished AS (
        UPDATE task
-       SET status = CASE WHEN attempts >= $4 THEN 'failed' ELSE 'pending' END,
+       SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
            run_at = CASE
-             WHEN attempts >= $4 THEN run_at
-             ELSE now() + ($5 || ' milliseconds')::interval
+             WHEN attempts >= max_attempts THEN run_at
+             ELSE now() + ($4 || ' milliseconds')::interval
            END,
            locked_by = NULL,
            locked_until = NULL
@@ -159,7 +159,7 @@ export async function failTask(
          AND task_attempts.finished_at IS NULL
      )
      SELECT workflow_id FROM finished`,
-    [taskId, workerId, attempts, MAX_ATTEMPTS, String(delayMs), error ?? null],
+    [taskId, workerId, attempts, String(delayMs), error ?? null],
   );
   const row = rows[0];
   if (!row) return false;
@@ -189,7 +189,7 @@ export async function requeueExpired(): Promise<number> {
   const { rows } = await pool.query<{ workflow_id: string }>(
     `WITH expired AS (
        UPDATE task
-       SET status = CASE WHEN attempts >= $1 THEN 'failed' ELSE 'pending' END,
+       SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
            locked_by = NULL,
            locked_until = NULL,
            run_at = now()
@@ -208,7 +208,6 @@ export async function requeueExpired(): Promise<number> {
          AND task_attempts.finished_at IS NULL
      )
      SELECT workflow_id FROM expired`,
-    [MAX_ATTEMPTS],
   );
 
   const workflowIds = [...new Set(rows.map((row) => Number(row.workflow_id)))];
@@ -216,6 +215,97 @@ export async function requeueExpired(): Promise<number> {
     await refreshWorkflowStatus(workflowId);
   }
   return rows.length;
+}
+
+export type DeadTask = {
+  id: number;
+  workflowId: number;
+  workflowName: string;
+  key: string;
+  name: string;
+  attempts: number;
+  lastError: string | null;
+};
+
+export async function listDeadTasks(): Promise<DeadTask[]> {
+  const { rows } = await pool.query<{
+    id: string;
+    workflow_id: string;
+    workflow_name: string;
+    key: string;
+    name: string;
+    attempts: number;
+    last_error: string | null;
+  }>(
+    `SELECT t.id, t.workflow_id, w.name AS workflow_name, t.key, t.name, t.attempts,
+            (
+              SELECT error
+              FROM task_attempts
+              WHERE task_id = t.id
+              ORDER BY attempt DESC
+              LIMIT 1
+            ) AS last_error
+     FROM task t
+     JOIN workflows w ON w.id = t.workflow_id
+     WHERE t.status = 'failed'
+     ORDER BY t.id`,
+  );
+
+  return rows.map((row) => ({
+    id: Number(row.id),
+    workflowId: Number(row.workflow_id),
+    workflowName: row.workflow_name,
+    key: row.key,
+    name: row.name,
+    attempts: row.attempts,
+    lastError: row.last_error,
+  }));
+}
+
+export async function retryDeadTask(
+  taskId: number,
+): Promise<{ id: number; retried: number[] } | "not_found" | "not_failed"> {
+  const existing = await pool.query<{ status: string }>(
+    `SELECT status FROM task WHERE id = $1`,
+    [taskId],
+  );
+  const task = existing.rows[0];
+  if (!task) return "not_found";
+  if (task.status !== "failed") return "not_failed";
+
+  const { rows } = await pool.query<{ id: string }>(
+    `WITH RECURSIVE downstream AS (
+       SELECT id, workflow_id
+       FROM task
+       WHERE id = $1 AND status = 'failed'
+       UNION
+       SELECT child.id, child.workflow_id
+       FROM task child
+       JOIN task_dependencies d ON d.task_id = child.id
+       JOIN downstream ON downstream.id = d.depends_on_id
+       WHERE child.status = 'failed'
+     ),
+     retried AS (
+       UPDATE task
+       SET status = 'pending',
+           run_at = now(),
+           locked_by = NULL,
+           locked_until = NULL,
+           max_attempts = attempts + $2
+       WHERE id IN (SELECT id FROM downstream)
+       RETURNING id, workflow_id
+     ),
+     reopened AS (
+       UPDATE workflows
+       SET status = 'pending'
+       WHERE id IN (SELECT workflow_id FROM retried)
+         AND status = 'failed'
+     )
+     SELECT id FROM retried ORDER BY id`,
+    [taskId, MAX_ATTEMPTS],
+  );
+
+  return { id: taskId, retried: rows.map((row) => Number(row.id)) };
 }
 
 async function refreshWorkflowStatus(workflowId: number): Promise<void> {

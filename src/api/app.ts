@@ -1,5 +1,6 @@
 import express from "express";
 import { pool } from "../db/pool.js";
+import { deadLetterRouter } from "./routes/deadLetter.js";
 import { workflowsRouter } from "./routes/workflows.js";
 
 export function createApp() {
@@ -12,6 +13,7 @@ export function createApp() {
   });
 
   app.use("/workflows", workflowsRouter);
+  app.use("/dead-letter", deadLetterRouter);
 
   app.use(
     (
