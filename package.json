@@ -18,7 +18,8 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
-    "dev:reaper": "tsx watch src/reaper/index.ts"
+    "dev:reaper": "tsx watch src/reaper/index.ts",
+    "chaos": "tsx scripts/chaos.ts"
   },
   "dependencies": {
     "express": "^5.2.1",

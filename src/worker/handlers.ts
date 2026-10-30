@@ -42,11 +42,33 @@ const sendEmail: TaskHandler = async (ctx) => {
   await recordSentEmail(ctx.idempotencyKey, ctx.taskId, ctx.idempotencyKey);
 };
 
+const CHAOS_PAUSE_MS = 1000;
+
+const chaosEmail: TaskHandler = async (ctx) => {
+  await recordSentEmail(ctx.idempotencyKey, ctx.taskId, ctx.idempotencyKey);
+  await new Promise<void>((resolve, reject) => {
+    if (ctx.signal.aborted) {
+      reject(new Error("task timed out"));
+      return;
+    }
+    const timer = setTimeout(resolve, CHAOS_PAUSE_MS);
+    ctx.signal.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        reject(new Error("task timed out"));
+      },
+      { once: true },
+    );
+  });
+};
+
 const handlers: Record<string, TaskHandler> = {
   echo,
   fail,
   sleep,
   "send-email": sendEmail,
+  "chaos-email": chaosEmail,
 };
 
 export function getHandler(taskName: string): TaskHandler {
