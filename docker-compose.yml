@@ -6,6 +6,7 @@ services:
       POSTGRES_PASSWORD: ferry
       POSTGRES_DB: ferry
     ports:
+      # 5433 on the host so it doesn't clash with a locally installed Postgres.
       - "5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -15,6 +16,49 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+
+  migrate:
+    build: .
+    command: ["node", "dist/scripts/migrate.js"]
+    environment:
+      DATABASE_URL: postgres://ferry:ferry@postgres:5432/ferry
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build: .
+    command: ["node", "dist/src/api/index.js"]
+    environment:
+      DATABASE_URL: postgres://ferry:ferry@postgres:5432/ferry
+      PORT: 3000
+    ports:
+      - "3000:3000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: ["node", "dist/src/worker/index.js"]
+    environment:
+      DATABASE_URL: postgres://ferry:ferry@postgres:5432/ferry
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  reaper:
+    build: .
+    command: ["node", "dist/src/reaper/index.js"]
+    environment:
+      DATABASE_URL: postgres://ferry:ferry@postgres:5432/ferry
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
 
 volumes:
   pgdata:
