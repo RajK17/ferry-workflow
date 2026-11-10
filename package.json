@@ -19,7 +19,8 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "dev:reaper": "tsx watch src/reaper/index.ts",
-    "chaos": "tsx scripts/chaos.ts"
+    "chaos": "tsx scripts/chaos.ts",
+    "bench": "tsx scripts/bench.ts"
   },
   "dependencies": {
     "express": "^5.2.1",
