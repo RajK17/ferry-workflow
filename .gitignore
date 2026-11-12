@@ -3,3 +3,10 @@ dist/
 coverage/
 .env
 .DS_Store
+
+# Local git history replay tooling (not part of the app)
+.history-snapshots/
+.commit-staging/
+scripts/replay-history.sh
+scripts/rewrite-dates-2026.sh
+docker-compose.postgres-only.yml
