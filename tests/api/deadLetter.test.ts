@@ -82,6 +82,38 @@ test("GET /dead-letter lists failed tasks and retry puts them back", async () =>
   expect(workflow.rows[0]?.status).toBe("pending");
 });
 
+test("retrying a failed child of a failed parent is rejected", async () => {
+  const created = await fetch(`${baseUrl}/workflows`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      name: "blocked",
+      tasks: [
+        { key: "A", name: "fail" },
+        { key: "B", name: "echo", dependsOn: ["A"] },
+      ],
+    }),
+  });
+  const { id: workflowId } = (await created.json()) as { id: number };
+  await exhaust("A");
+
+  const listed = await fetch(`${baseUrl}/dead-letter`);
+  const body = (await listed.json()) as { tasks: { id: number; key: string }[] };
+  const child = body.tasks.find((task) => task.key === "B");
+  const retried = await fetch(`${baseUrl}/dead-letter/${child?.id}/retry`, { method: "POST" });
+  expect(retried.status).toBe(409);
+  expect(await retried.json()).toEqual({ error: "parent_not_done" });
+
+  const tasks = await pool.query<{ key: string; status: string }>(
+    `SELECT key, status FROM task WHERE workflow_id = $1 ORDER BY key`,
+    [workflowId],
+  );
+  expect(tasks.rows).toEqual([
+    { key: "A", status: "failed" },
+    { key: "B", status: "failed" },
+  ]);
+});
+
 test("retrying a missing or live task is rejected", async () => {
   const missing = await fetch(`${baseUrl}/dead-letter/99999/retry`, { method: "POST" });
   expect(missing.status).toBe(404);

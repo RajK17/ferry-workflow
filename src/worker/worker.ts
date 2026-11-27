@@ -1,9 +1,11 @@
 import { idempotencyKey } from "../db/queries/effects.js";
-import { claimTask, completeTask, failTask } from "../db/queries/tasks.js";
+import { claimTask, completeTask, failTask, releaseLease } from "../db/queries/tasks.js";
 import { getHandler } from "./handlers.js";
 import { startHeartbeat } from "./heartbeat.js";
 
 const POLL_MS = 500;
+
+type StopReason = "timeout" | "lost_lease" | "shutdown";
 
 export type WorkerLoopOptions = {
   workerId: string;
@@ -12,14 +14,33 @@ export type WorkerLoopOptions = {
   exitWhenIdle?: boolean;
   leaseSeconds?: number;
   maxTasks?: number;
+  signal?: AbortSignal;
 };
 
 export async function runWorkerLoop(options: WorkerLoopOptions): Promise<void> {
-  const sleep = options.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const signal = options.signal;
+  const sleep =
+    options.sleep ??
+    ((ms) =>
+      new Promise<void>((resolve) => {
+        if (signal?.aborted) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(resolve, ms);
+        signal?.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true },
+        );
+      }));
   const running = options.running ?? { current: true };
   let finished = 0;
 
-  while (running.current) {
+  while (running.current && !signal?.aborted) {
     const task = await claimTask(options.workerId, options.leaseSeconds);
     if (!task) {
       if (options.exitWhenIdle) return;
@@ -27,10 +48,22 @@ export async function runWorkerLoop(options: WorkerLoopOptions): Promise<void> {
       continue;
     }
 
-    const stopHeartbeat = startHeartbeat(task, options.workerId, options.leaseSeconds);
     const controller = new AbortController();
+    let stopReason: StopReason | null = null;
+    const mark = (reason: StopReason) => {
+      if (stopReason !== null) return;
+      stopReason = reason;
+      controller.abort();
+    };
+
+    const stopHeartbeat = startHeartbeat(task, options.workerId, options.leaseSeconds, () =>
+      mark("lost_lease"),
+    );
+    const onShutdown = () => mark("shutdown");
+    signal?.addEventListener("abort", onShutdown, { once: true });
+
     try {
-      await runWithTimeout(task.timeoutMs, controller, () =>
+      await runUntilSettled(task.timeoutMs, () => mark("timeout"), () =>
         getHandler(task.name)({
           taskId: task.id,
           workflowId: task.workflowId,
@@ -39,35 +72,63 @@ export async function runWorkerLoop(options: WorkerLoopOptions): Promise<void> {
           signal: controller.signal,
         }),
       );
-      const ok = await completeTask(task.id, options.workerId, task.attempts);
-      if (!ok) {
-        console.warn(`completeTask did not update task ${task.id} (lost lease?)`);
+
+      if (stopReason === "lost_lease") {
+        // The lease belongs to someone else. Do not write the row.
+      } else if (stopReason === "timeout") {
+        await failTask(
+          task.id,
+          options.workerId,
+          task.attempts,
+          `timed out after ${task.timeoutMs}ms`,
+        );
+      } else {
+        const ok = await completeTask(task.id, options.workerId, task.attempts);
+        if (!ok) {
+          console.warn(`completeTask did not update task ${task.id} (lost lease?)`);
+        }
       }
     } catch (err) {
-      console.error(`task ${task.id} failed`, err);
-      const message = err instanceof Error ? err.message : String(err);
-      await failTask(task.id, options.workerId, task.attempts, message);
+      if (stopReason === "lost_lease") {
+        // The handler stopped after the lease moved on. Leave the row alone.
+      } else if (stopReason === "shutdown") {
+        await releaseLease(task.id, options.workerId, task.attempts);
+      } else {
+        console.error(`task ${task.id} failed`, err);
+        const message = err instanceof Error ? err.message : String(err);
+        await failTask(task.id, options.workerId, task.attempts, message);
+      }
     } finally {
+      signal?.removeEventListener("abort", onShutdown);
       stopHeartbeat();
       finished += 1;
     }
 
+    if (signal?.aborted || !running.current) return;
     if (options.maxTasks !== undefined && finished >= options.maxTasks) return;
   }
 }
 
-function runWithTimeout(
+function runUntilSettled(
   timeoutMs: number,
-  controller: AbortController,
+  markTimeout: () => void,
   run: () => Promise<void>,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      controller.abort();
-      reject(new Error(`timed out after ${timeoutMs}ms`));
+      markTimeout();
     }, timeoutMs);
 
-    run().then(
+    let pending: Promise<void>;
+    try {
+      pending = run();
+    } catch (err) {
+      clearTimeout(timer);
+      reject(err);
+      return;
+    }
+
+    pending.then(
       () => {
         clearTimeout(timer);
         resolve();

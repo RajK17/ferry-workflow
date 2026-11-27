@@ -28,6 +28,10 @@ deadLetterRouter.post("/:id/retry", async (req, res, next) => {
       res.status(409).json({ error: "not_failed" });
       return;
     }
+    if (result === "parent_not_done") {
+      res.status(409).json({ error: "parent_not_done" });
+      return;
+    }
     res.json(result);
   } catch (err) {
     next(err);

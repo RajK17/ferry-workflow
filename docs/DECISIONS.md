@@ -1,15 +1,51 @@
-# Design Decisions
+# Design decisions
 
-One entry per decision. Keep each short. These become your interview answers.
+Short record of choices already in the code. Known gaps are in [REVIEW.md](REVIEW.md), not here.
 
-## Template
+### 001: Postgres is the queue
 
-### NNN: Title (date)
-- **Decision:** what you chose
-- **Alternatives:** what you considered
-- **Why:** the reason, including trade-offs you accepted
+- **Decision:** Workers claim with one `UPDATE ... WHERE id = (SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1)`. There is no Redis, SQS, or in-process queue.
+- **Alternatives:** A broker, or `SELECT` then `UPDATE` in two statements.
+- **Why:** The row lock is the claim. A second statement would let two workers take the same task. The partial index `task_pending_run_at_idx` keeps that select on pending rows.
 
----
+### 002: `bigserial` ids, text statuses
 
-<!-- Module 1 questions to answer first: workflow vs task vs attempt; how to store
-dependencies; status values + transitions; claim columns; indexes; bigserial vs uuid. -->
+- **Decision:** Primary keys are `bigserial`. Status columns are `text` with a `CHECK`. The driver returns bigints as strings; query code turns them into numbers.
+- **Alternatives:** UUIDs. A Postgres enum for status.
+- **Why:** Serial keys are enough for one database and stay ordered for the claim index. A `CHECK` constraint can grow in a later migration without an enum rewrite.
+
+### 003: Dependencies are an edge table
+
+- **Decision:** A task has a client `key`, unique per workflow. Edges live in `task_dependencies`. A task can be claimed only when every parent is `done`.
+- **Alternatives:** A `depends_on text[]` column. Claiming any child whose parent is merely not `failed`.
+- **Why:** Edges can be indexed from both sides. "Parent is done" is the rule that makes a DAG a workflow instead of a bag of jobs.
+
+### 004: Fencing is `locked_by` plus `attempts`
+
+- **Decision:** `completeTask`, `failTask`, and `extendLease` update a row only when it is `running`, `locked_by` is this worker, and `attempts` is the attempt that worker claimed. The lease duration defaults to 30 seconds. The heartbeat runs at about one third of that. A failed heartbeat aborts the handler, and that worker does not complete or fail the row. `SIGINT` / `SIGTERM` abort the current handler and, if this worker still owns the attempt, set the task back to `pending` with outcome `released`. Task completion, attempt outcome, descendant failure, and workflow status commit in one transaction.
+- **Alternatives:** A lease timestamp alone. A generation token in a separate column.
+- **Why:** `attempts` already increments on claim, so it is a fence. A worker whose lease expired cannot complete a task that someone else has reclaimed.
+
+### 005: Time comes from the database
+
+- **Decision:** `run_at`, `locked_until`, and attempt timestamps use `now()` in SQL.
+- **Alternatives:** The worker's clock.
+- **Why:** Workers can disagree about the time. Eligibility and expiry have to use one clock.
+
+### 006: Retries use full jitter, then dead-letter as a status
+
+- **Decision:** Backoff is uniform between 0 and `min(60s, 500ms * 2^(attempt-1))`. When `attempts` reaches `max_attempts` (default 3), the task becomes `failed`. There is no dead-letter table. `GET /dead-letter` lists `failed` tasks. A manual retry sets `max_attempts = attempts + 3` and does not reset `attempts`.
+- **Alternatives:** Equal jitter or decorrelated jitter. A separate dead-letter table. Resetting `attempts` to 0 on retry.
+- **Why:** Full jitter spreads retries after a shared outage. `task_attempts` is unique on `(task_id, attempt)`, so the attempt counter cannot go backwards.
+
+### 007: Delivery is at-least-once
+
+- **Decision:** A crash after a side effect and before `completeTask` runs the handler again. Idempotency is a unique `sent_emails` row keyed by `workflowId:taskKey`, and only the email handlers write it. That insert is not in the same transaction as completion.
+- **Alternatives:** Exactly-once execution. Idempotency inside every handler, committed with the task.
+- **Why:** The scheduler can guarantee a single owner of a row, not a single execution of user code. The email table is the demo of the effect-side rule. Extending that rule to every handler is listed in [REVIEW.md](REVIEW.md).
+
+### 008: One database, three processes
+
+- **Decision:** API, worker, and reaper are separate processes and share `src/db/queries`. Compose can run many workers. One reaper is enough.
+- **Alternatives:** Claim logic inside the API process. A leader election for the reaper.
+- **Why:** Workers scale by adding processes. The API does not need to be up for tasks to finish. Requeue of an expired lease is safe to repeat.

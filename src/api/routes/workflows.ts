@@ -31,20 +31,15 @@ workflowsRouter.post("/", async (req, res, next) => {
   }
 });
 
-// GET /workflows/:id — owner implements (return workflow + task rows; 404 if missing).
-workflowsRouter.get("/:id", async(req,res,next )=>{
-  try{
-  const workflow =await getWorkflowById(req.params.id);
-  if(!workflow){
-    res.status(404).json({
-      error:"not_found"});
+workflowsRouter.get("/:id", async (req, res, next) => {
+  try {
+    const workflow = await getWorkflowById(req.params.id);
+    if (!workflow) {
+      res.status(404).json({ error: "not_found" });
       return;
     }
     const tasks = await getTasksByWorkflowId(req.params.id);
-    res.json({
-      workflow,
-      tasks,
-    });
+    res.json({ workflow, tasks });
   } catch (err) {
     next(err);
   }

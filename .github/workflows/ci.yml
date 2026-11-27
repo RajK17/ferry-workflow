@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: ferry
+          POSTGRES_PASSWORD: ferry
+          POSTGRES_DB: ferry
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ferry"
+          --health-interval 3s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://ferry:ferry@localhost:5432/ferry
+      TEST_DATABASE_URL: postgres://ferry:ferry@localhost:5432/ferry_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.11.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Create ferry_test database
+        run: |
+          PGPASSWORD=ferry psql -h localhost -U ferry -d ferry -c "CREATE DATABASE ferry_test OWNER ferry;"
+      - run: pnpm migrate
+      - run: pnpm migrate:test
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm test

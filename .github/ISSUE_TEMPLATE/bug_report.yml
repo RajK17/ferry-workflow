@@ -1,0 +1,25 @@
+name: Bug report
+description: Something is broken or behaves incorrectly
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [docs/REVIEW.md](../blob/main/docs/REVIEW.md) for known limitations before filing.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+      placeholder: Steps to reproduce, expected vs actual
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit or version
+      placeholder: git sha or 0.0.1
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      placeholder: Node version, Docker/local, worker count

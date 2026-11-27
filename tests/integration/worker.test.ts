@@ -42,7 +42,10 @@ test("two workers claim different tasks", async () => {
 test("a worker runs every task once", async () => {
   const { id } = await createWorkflow({
     name: "demo",
-    tasks: [{ name: "echo" }, { name: "other" }],
+    tasks: [
+      { key: "a", name: "echo" },
+      { key: "b", name: "echo" },
+    ],
   });
 
   await runWorkerLoop({ workerId: "worker-1", exitWhenIdle: true, leaseSeconds: 30 });
@@ -247,4 +250,106 @@ test("sending the same email twice stores one row", async () => {
     [key],
   );
   expect(emails.rows[0]?.count).toBe("1");
+});
+
+async function waitFor(check: () => Promise<boolean>): Promise<void> {
+  const started = Date.now();
+  while (Date.now() - started < 5_000) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("timed out waiting for condition");
+}
+
+test("an unknown handler fails the attempt", async () => {
+  const { id } = await createWorkflow({
+    name: "typo",
+    tasks: [{ name: "not-a-handler" }],
+  });
+
+  await runWorkerLoop({
+    workerId: "worker-1",
+    exitWhenIdle: true,
+    maxTasks: 1,
+    leaseSeconds: 30,
+  });
+
+  const row = await pool.query<{ status: string; attempts: number }>(
+    `SELECT status, attempts FROM task WHERE workflow_id = $1`,
+    [id],
+  );
+  expect(row.rows[0]).toMatchObject({ status: "pending", attempts: 1 });
+
+  const attempt = await pool.query<{ error: string }>(
+    `SELECT error FROM task_attempts WHERE task_id = (SELECT id FROM task WHERE workflow_id = $1)`,
+    [id],
+  );
+  expect(attempt.rows[0]?.error).toBe("unknown handler: not-a-handler");
+});
+
+test("a lost lease aborts the handler and does not complete the task", async () => {
+  const { id } = await createWorkflow({
+    name: "lease",
+    tasks: [{ name: "sleep", timeoutMs: 30_000 }],
+  });
+
+  const loop = runWorkerLoop({
+    workerId: "worker-1",
+    maxTasks: 1,
+    leaseSeconds: 1,
+  });
+
+  await waitFor(async () => {
+    const row = await pool.query<{ status: string }>(
+      `SELECT status FROM task WHERE workflow_id = $1`,
+      [id],
+    );
+    return row.rows[0]?.status === "running";
+  });
+
+  await pool.query(`UPDATE task SET locked_by = 'other' WHERE workflow_id = $1`, [id]);
+  await loop;
+
+  const row = await pool.query<{ status: string; locked_by: string }>(
+    `SELECT status, locked_by FROM task WHERE workflow_id = $1`,
+    [id],
+  );
+  expect(row.rows[0]).toMatchObject({ status: "running", locked_by: "other" });
+});
+
+test("shutdown releases the current lease", async () => {
+  const { id } = await createWorkflow({
+    name: "stop",
+    tasks: [{ name: "sleep", timeoutMs: 30_000 }],
+  });
+  const shutdown = new AbortController();
+
+  const loop = runWorkerLoop({
+    workerId: "worker-1",
+    signal: shutdown.signal,
+    leaseSeconds: 30,
+  });
+
+  await waitFor(async () => {
+    const row = await pool.query<{ status: string }>(
+      `SELECT status FROM task WHERE workflow_id = $1`,
+      [id],
+    );
+    return row.rows[0]?.status === "running";
+  });
+
+  shutdown.abort();
+  await loop;
+
+  const row = await pool.query<{ status: string; locked_by: string | null }>(
+    `SELECT status, locked_by FROM task WHERE workflow_id = $1`,
+    [id],
+  );
+  expect(row.rows[0]).toMatchObject({ status: "pending", locked_by: null });
+
+  const attempt = await pool.query<{ outcome: string }>(
+    `SELECT outcome FROM task_attempts WHERE task_id = (SELECT id FROM task WHERE workflow_id = $1)`,
+    [id],
+  );
+  expect(attempt.rows[0]?.outcome).toBe("released");
 });

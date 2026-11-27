@@ -1,9 +1,25 @@
 {
   "name": "ferry",
   "version": "0.0.1",
-  "description": "Distributed workflow engine on PostgreSQL",
-  "private": true,
+  "description": "Postgres-backed workflow engine with SKIP LOCKED workers",
+  "license": "MIT",
+  "private": false,
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/thisis-manan/Ferry.git"
+  },
+  "bugs": {
+    "url": "https://github.com/thisis-manan/Ferry/issues"
+  },
+  "homepage": "https://github.com/thisis-manan/Ferry#readme",
+  "keywords": [
+    "workflow",
+    "postgresql",
+    "job-queue",
+    "skip-locked",
+    "dag"
+  ],
   "engines": {
     "node": ">=22"
   },

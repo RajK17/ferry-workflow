@@ -1,4 +1,5 @@
 import { InvalidWorkflowError, normalizeTasks, validateTasks } from "../../core/dag.js";
+import { DEFAULT_TIMEOUT_MS } from "../../core/states.js";
 import type { CreateWorkflowBody } from "../../core/schemas.js";
 import { pool } from "../pool.js";
 
@@ -12,9 +13,12 @@ export type WorkflowRow = {
 export type TaskRow = {
   id: number;
   workflow_id: number;
+  key: string;
   name: string;
   status: string;
   attempts: number;
+  timeout_ms: number;
+  depends_on: string[];
   run_at: Date;
   locked_by: string | null;
   locked_until: Date | null;
@@ -44,27 +48,41 @@ export async function getTasksByWorkflowId(id: string): Promise<TaskRow[]> {
   const { rows } = await pool.query<{
     id: string;
     workflow_id: string;
+    key: string;
     name: string;
     status: string;
     attempts: number;
+    timeout_ms: number;
+    depends_on: string[] | null;
     run_at: Date;
     locked_by: string | null;
     locked_until: Date | null;
     created_at: Date;
   }>(
-    `SELECT id, workflow_id, name, status, attempts, run_at, locked_by, locked_until, created_at
-     FROM task
-     WHERE workflow_id = $1
-     ORDER BY id`,
+    `SELECT t.id, t.workflow_id, t.key, t.name, t.status, t.attempts, t.timeout_ms, t.run_at,
+            t.locked_by, t.locked_until, t.created_at,
+            COALESCE(
+              array_agg(parent.key ORDER BY parent.key) FILTER (WHERE parent.key IS NOT NULL),
+              '{}'
+            ) AS depends_on
+     FROM task t
+     LEFT JOIN task_dependencies d ON d.task_id = t.id
+     LEFT JOIN task parent ON parent.id = d.depends_on_id
+     WHERE t.workflow_id = $1
+     GROUP BY t.id
+     ORDER BY t.id`,
     [id],
   );
 
   return rows.map((row) => ({
     id: Number(row.id),
     workflow_id: Number(row.workflow_id),
+    key: row.key,
     name: row.name,
     status: row.status,
     attempts: row.attempts,
+    timeout_ms: row.timeout_ms,
+    depends_on: row.depends_on ?? [],
     run_at: row.run_at,
     locked_by: row.locked_by,
     locked_until: row.locked_until,
@@ -90,11 +108,25 @@ export async function createWorkflow(input: CreateWorkflowBody): Promise<{ id: n
       throw new Error("INSERT INTO workflows returned no row");
     }
 
+    const idByKey = new Map<string, string>();
     for (const task of tasks) {
-      await client.query(`INSERT INTO task (workflow_id, name) VALUES ($1, $2)`, [
-        workflow.id,
-        task.name,
-      ]);
+      const inserted = await client.query<{ id: string }>(
+        `INSERT INTO task (workflow_id, key, name, timeout_ms) VALUES ($1, $2, $3, $4) RETURNING id`,
+        [workflow.id, task.key, task.name, task.timeoutMs ?? DEFAULT_TIMEOUT_MS],
+      );
+      const row = inserted.rows[0];
+      if (!row) throw new Error("INSERT INTO task returned no row");
+      idByKey.set(task.key, row.id);
+    }
+
+    for (const task of tasks) {
+      const taskId = idByKey.get(task.key);
+      for (const dep of task.dependsOn) {
+        await client.query(
+          `INSERT INTO task_dependencies (task_id, depends_on_id) VALUES ($1, $2)`,
+          [taskId, idByKey.get(dep)],
+        );
+      }
     }
 
     await client.query("COMMIT");

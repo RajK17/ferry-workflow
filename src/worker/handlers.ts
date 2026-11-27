@@ -71,6 +71,15 @@ const handlers: Record<string, TaskHandler> = {
   "chaos-email": chaosEmail,
 };
 
+export class UnknownHandlerError extends Error {
+  constructor(taskName: string) {
+    super(`unknown handler: ${taskName}`);
+    this.name = "UnknownHandlerError";
+  }
+}
+
 export function getHandler(taskName: string): TaskHandler {
-  return handlers[taskName] ?? echo;
+  const handler = handlers[taskName];
+  if (!handler) throw new UnknownHandlerError(taskName);
+  return handler;
 }

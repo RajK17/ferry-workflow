@@ -10,3 +10,4 @@ coverage/
 scripts/replay-history.sh
 scripts/rewrite-dates-2026.sh
 docker-compose.postgres-only.yml
+.git-rewrite/
