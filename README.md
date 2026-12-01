@@ -1,6 +1,6 @@
 # Ferry
 
-[![CI](https://github.com/thisis-manan/Ferry/actions/workflows/ci.yml/badge.svg)](https://github.com/thisis-manan/Ferry/actions/workflows/ci.yml)
+[![CI](https://github.com/thisis-manan/ferry-workflow/actions/workflows/ci.yml/badge.svg)](https://github.com/thisis-manan/ferry-workflow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Postgres-backed workflow engine: DAG definitions, `FOR UPDATE SKIP LOCKED` claiming, leases, retries, and dead-letter admin.
