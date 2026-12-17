@@ -267,55 +267,83 @@ async function countRows(table: "task_effects" | "sent_emails", key?: string): P
   return Number(rows[0]?.count);
 }
 
-test("completing each handler writes one effect row", async () => {
+async function taskStatus(taskId: number): Promise<string | undefined> {
+  const { rows } = await pool.query<{ status: string }>(`SELECT status FROM task WHERE id = $1`, [
+    taskId,
+  ]);
+  return rows[0]?.status;
+}
+
+test("the worker runs each handler and commits its effects", { timeout: 30_000 }, async () => {
   const names = ["echo", "sleep", "send-email", "chaos-email"];
   const { id } = await createWorkflow({
     name: "effects",
     tasks: names.map((name) => ({ key: name, name })),
   });
 
-  for (const name of names) {
-    const task = await claimTask("worker-1", 30);
-    expect(task?.name).toBe(name);
-    expect(await completeTask(task!.id, "worker-1", task!.attempts)).toBe(true);
-  }
-
-  const { rows } = await pool.query<{ idempotency_key: string; handler: string; attempt: number }>(
-    `SELECT idempotency_key, handler, attempt FROM task_effects ORDER BY task_id`,
-  );
-  expect(rows).toEqual(
-    names.map((name) => ({ idempotency_key: `${id}:${name}`, handler: name, attempt: 1 })),
-  );
-});
-
-test("the worker commits a handler's email with the completion", async () => {
-  const { id } = await createWorkflow({
-    name: "mail-loop",
-    tasks: [{ key: "welcome", name: "send-email" }],
-  });
-
   await runWorkerLoop({ workerId: "worker-1", exitWhenIdle: true, leaseSeconds: 30 });
 
-  expect(await countRows("sent_emails", `${id}:welcome`)).toBe(1);
-  expect(await countRows("task_effects", `${id}:welcome`)).toBe(1);
+  const effects = await pool.query<{ idempotency_key: string; handler: string; attempt: number }>(
+    `SELECT idempotency_key, handler, attempt FROM task_effects ORDER BY task_id`,
+  );
+  expect(effects.rows).toEqual(
+    names.map((name) => ({ idempotency_key: `${id}:${name}`, handler: name, attempt: 1 })),
+  );
+
+  const emails = await pool.query<{ idempotency_key: string }>(
+    `SELECT idempotency_key FROM sent_emails ORDER BY task_id`,
+  );
+  expect(emails.rows.map((row) => row.idempotency_key)).toEqual([
+    `${id}:send-email`,
+    `${id}:chaos-email`,
+  ]);
 });
 
-test("completing a task whose effects already exist keeps one row of each", async () => {
+test("a conflicting effect row rolls back the completion", async () => {
   const { id } = await createWorkflow({
     name: "again",
     tasks: [{ key: "welcome", name: "send-email" }],
   });
-  const effect = { email: { recipient: "someone" } };
   const first = await claimTask("worker-a", 30);
-  await completeTask(first!.id, "worker-a", first!.attempts, effect);
+  await completeTask(first!.id, "worker-a", first!.attempts, { email: { recipient: "first" } });
 
   // Put the finished task back in the queue so it completes a second time.
   await pool.query(`UPDATE task SET status = 'pending' WHERE id = $1`, [first!.id]);
   const second = await claimTask("worker-b", 30);
 
-  expect(await completeTask(second!.id, "worker-b", second!.attempts, effect)).toBe(true);
-  expect(await countRows("task_effects", `${id}:welcome`)).toBe(1);
-  expect(await countRows("sent_emails", `${id}:welcome`)).toBe(1);
+  await expect(
+    completeTask(second!.id, "worker-b", second!.attempts, { email: { recipient: "second" } }),
+  ).rejects.toThrow(`task_effects already has a row for ${id}:welcome`);
+
+  expect(await taskStatus(second!.id)).toBe("running");
+  const effects = await pool.query(`SELECT attempt FROM task_effects`);
+  expect(effects.rows).toEqual([{ attempt: 1 }]);
+  const emails = await pool.query(`SELECT recipient FROM sent_emails`);
+  expect(emails.rows).toEqual([{ recipient: "first" }]);
+});
+
+test("a conflicting email row fails the attempt and leaves no effect row", async () => {
+  const { id } = await createWorkflow({
+    name: "stale-mail",
+    tasks: [{ key: "welcome", name: "send-email" }],
+  });
+  await pool.query(
+    `INSERT INTO sent_emails (idempotency_key, task_id, recipient)
+     SELECT $1, id, 'old' FROM task WHERE workflow_id = $2`,
+    [`${id}:welcome`, id],
+  );
+
+  await runWorkerLoop({ workerId: "worker-1", exitWhenIdle: true, maxTasks: 1, leaseSeconds: 30 });
+
+  expect(await countRows("task_effects")).toBe(0);
+  const emails = await pool.query(`SELECT recipient FROM sent_emails`);
+  expect(emails.rows).toEqual([{ recipient: "old" }]);
+  const attempts = await pool.query(`SELECT outcome, error FROM task_attempts`);
+  expect(attempts.rows).toEqual([
+    { outcome: "failed", error: `sent_emails already has a row for ${id}:welcome` },
+  ]);
+  const task = await pool.query(`SELECT status FROM task WHERE workflow_id = $1`, [id]);
+  expect(task.rows).toEqual([{ status: "pending" }]);
 });
 
 test("a rejected completion leaves no effect rows", async () => {
@@ -340,10 +368,7 @@ test("a rolled back completion leaves no effect row and the task running", async
 
   expect(await countRows("task_effects")).toBe(0);
   expect(await countRows("sent_emails")).toBe(0);
-  const row = await pool.query<{ status: string }>(`SELECT status FROM task WHERE id = $1`, [
-    task!.id,
-  ]);
-  expect(row.rows[0]?.status).toBe("running");
+  expect(await taskStatus(task!.id)).toBe("running");
   const attempt = await pool.query<{ outcome: string | null }>(
     `SELECT outcome FROM task_attempts WHERE task_id = $1`,
     [task!.id],

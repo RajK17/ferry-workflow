@@ -40,7 +40,7 @@ Short record of choices already in the code. Known gaps are in [REVIEW.md](REVIE
 
 ### 007: Delivery is at-least-once, completion is recorded once
 
-- **Decision:** A crash before `completeTask` commits runs the handler again. `completeTask` inserts one `task_effects` row, unique on `workflowId:taskKey`, in the same transaction as `status = 'done'`, behind the same fence as decision 004. A handler does not write its own effect row: it returns the effect, and `completeTask` writes it (`sent_emails` for the email demo). Failure and lease release write neither, so the task can run again.
+- **Decision:** A crash before `completeTask` commits runs the handler again. `completeTask` inserts one `task_effects` row, unique on `workflowId:taskKey`, in the same transaction as `status = 'done'`, behind the same fence as decision 004. A handler does not write its own effect row: it returns the effect, and `completeTask` writes it (`sent_emails` for the email demo). Failure and lease release write neither, so the task can run again. If either insert finds an existing row, the completion rolls back and the attempt fails, so a task is never `done` with its effect discarded.
 - **Alternatives:** Exactly-once execution. Handlers inserting their own row before completion. Passing the transaction to the handler and holding it open while the handler runs.
 - **Why:** The scheduler can guarantee a single owner of a row, not a single execution of user code. Writes that commit with the completion happen once. Calls to other systems are not covered and need the idempotency key on their side.
 

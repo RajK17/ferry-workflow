@@ -18,7 +18,7 @@ The scheduler is the solid part.
 - `SIGINT` and `SIGTERM` stop new claims, abort the current handler, and release the lease when this worker still owns the attempt (`outcome = 'released'`).
 - An unknown handler name fails the attempt. It does not run as `echo`.
 - `POST /dead-letter/:id/retry` rejects with `parent_not_done` when a parent is not `done` and is not part of the same retry.
-- `completeTask` writes one `task_effects` row, keyed by `workflowId:taskKey`, in the same transaction as `status = 'done'`. A rejected or rolled back completion writes none. The `sent_emails` row of `send-email` and `chaos-email` commits in that transaction too, so it exists only for a completed task.
+- `completeTask` writes one `task_effects` row, keyed by `workflowId:taskKey`, in the same transaction as `status = 'done'`. A rejected or rolled back completion writes none. If the effect row or the email row already exists, the completion rolls back and the attempt fails. The `sent_emails` row of `send-email` and `chaos-email` commits in that transaction too, so it exists only for a completed task.
 - Claim, completion, failure, and expiry record `task_attempts` in the same statement as the task update.
 
 ## Limitations
@@ -29,7 +29,7 @@ The worker waits for the handler promise and will not complete a row it no longe
 
 ### Effects outside the database can still repeat
 
-The effect row records that a task completed. It cannot undo or prevent a call to another system. A crash after such a call and before `completeTask` runs the handler again. A real sender has to pass `ctx.idempotencyKey` to a provider that deduplicates on it. Tasks completed before migration 010 have no effect row. A worker still running the old code writes none, and writes `sent_emails` before completion.
+The effect row records that a task completed. It cannot undo or prevent a call to another system. A crash after such a call and before `completeTask` runs the handler again. A real sender has to pass `ctx.idempotencyKey` to a provider that deduplicates on it. Tasks completed before migration 010 have no effect row. A worker still running the old code writes none, and writes `sent_emails` before completion. An email task that has such a row but is not `done` cannot complete: each attempt fails on the conflict until the task is dead-lettered, and a retry fails the same way until the row is removed.
 
 ### The API is an open admin port
 
