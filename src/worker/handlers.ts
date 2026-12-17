@@ -1,4 +1,4 @@
-import { recordSentEmail } from "../db/queries/effects.js";
+import type { TaskEffect } from "../db/queries/effects.js";
 
 export type TaskContext = {
   taskId: number;
@@ -8,7 +8,8 @@ export type TaskContext = {
   signal: AbortSignal;
 };
 
-export type TaskHandler = (ctx: TaskContext) => Promise<void>;
+// A returned effect is written by completeTask, in the completion transaction.
+export type TaskHandler = (ctx: TaskContext) => Promise<TaskEffect | void>;
 
 const echo: TaskHandler = async (ctx) => {
   console.log(`[echo] task ${ctx.taskId} workflow ${ctx.workflowId} worker ${ctx.workerId}`);
@@ -39,13 +40,12 @@ const sleep: TaskHandler = async (ctx) => {
 };
 
 const sendEmail: TaskHandler = async (ctx) => {
-  await recordSentEmail(ctx.idempotencyKey, ctx.taskId, ctx.idempotencyKey);
+  return { email: { recipient: ctx.idempotencyKey } };
 };
 
 const CHAOS_PAUSE_MS = 1000;
 
 const chaosEmail: TaskHandler = async (ctx) => {
-  await recordSentEmail(ctx.idempotencyKey, ctx.taskId, ctx.idempotencyKey);
   await new Promise<void>((resolve, reject) => {
     if (ctx.signal.aborted) {
       reject(new Error("task timed out"));
@@ -61,6 +61,7 @@ const chaosEmail: TaskHandler = async (ctx) => {
       { once: true },
     );
   });
+  return { email: { recipient: ctx.idempotencyKey } };
 };
 
 const handlers: Record<string, TaskHandler> = {

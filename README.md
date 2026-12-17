@@ -45,7 +45,7 @@ curl -s http://localhost:3000/health
 - Task claim with `SKIP LOCKED`, leases, heartbeats, reaper
 - Retries with jittered backoff; dead-letter list and manual retry
 - Task attempt history; per-task timeouts
-- Demo idempotency for email handlers
+- One effect row per completed task; demo email effect committed with completion
 - Docker Compose (API, workers, reaper, Postgres)
 
 ## Repository layout

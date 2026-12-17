@@ -43,9 +43,9 @@ Rough expectation: tens of workers on a single small Postgres instance is fine f
 
 - **At-least-once** task delivery: a crash after side effects but before `completeTask` can rerun the handler.
 - **Fencing** on `locked_by` + `attempts` prevents a stale worker from committing completion.
-- Idempotent handlers (see `send-email`) are required for exactly-once **effects**.
+- Database effects returned by a handler commit with the completion (see `send-email`), so they happen once. Effects outside the database need idempotency at the receiver.
 
-A handler that ignores `AbortSignal` can still overlap the worker that reclaims the row. That limit, and the idempotency limit, are in [REVIEW.md](REVIEW.md).
+A handler that ignores `AbortSignal` can still overlap the worker that reclaims the row. That limit, and the limit on outside effects, are in [REVIEW.md](REVIEW.md).
 
 ## Configuration
 

@@ -38,11 +38,11 @@ Short record of choices already in the code. Known gaps are in [REVIEW.md](REVIE
 - **Alternatives:** Equal jitter or decorrelated jitter. A separate dead-letter table. Resetting `attempts` to 0 on retry.
 - **Why:** Full jitter spreads retries after a shared outage. `task_attempts` is unique on `(task_id, attempt)`, so the attempt counter cannot go backwards.
 
-### 007: Delivery is at-least-once
+### 007: Delivery is at-least-once, completion is recorded once
 
-- **Decision:** A crash after a side effect and before `completeTask` runs the handler again. Idempotency is a unique `sent_emails` row keyed by `workflowId:taskKey`, and only the email handlers write it. That insert is not in the same transaction as completion.
-- **Alternatives:** Exactly-once execution. Idempotency inside every handler, committed with the task.
-- **Why:** The scheduler can guarantee a single owner of a row, not a single execution of user code. The email table is the demo of the effect-side rule. Extending that rule to every handler is listed in [REVIEW.md](REVIEW.md).
+- **Decision:** A crash before `completeTask` commits runs the handler again. `completeTask` inserts one `task_effects` row, unique on `workflowId:taskKey`, in the same transaction as `status = 'done'`, behind the same fence as decision 004. A handler does not write its own effect row: it returns the effect, and `completeTask` writes it (`sent_emails` for the email demo). Failure and lease release write neither, so the task can run again.
+- **Alternatives:** Exactly-once execution. Handlers inserting their own row before completion. Passing the transaction to the handler and holding it open while the handler runs.
+- **Why:** The scheduler can guarantee a single owner of a row, not a single execution of user code. Writes that commit with the completion happen once. Calls to other systems are not covered and need the idempotency key on their side.
 
 ### 008: One database, three processes
 

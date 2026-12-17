@@ -1,6 +1,7 @@
 import { idempotencyKey } from "../db/queries/effects.js";
 import { claimTask, completeTask, failTask, releaseLease } from "../db/queries/tasks.js";
 import { getHandler } from "./handlers.js";
+import type { TaskHandler } from "./handlers.js";
 import { startHeartbeat } from "./heartbeat.js";
 
 const POLL_MS = 500;
@@ -63,7 +64,7 @@ export async function runWorkerLoop(options: WorkerLoopOptions): Promise<void> {
     signal?.addEventListener("abort", onShutdown, { once: true });
 
     try {
-      await runUntilSettled(task.timeoutMs, () => mark("timeout"), () =>
+      const effect = await runUntilSettled(task.timeoutMs, () => mark("timeout"), () =>
         getHandler(task.name)({
           taskId: task.id,
           workflowId: task.workflowId,
@@ -83,7 +84,12 @@ export async function runWorkerLoop(options: WorkerLoopOptions): Promise<void> {
           `timed out after ${task.timeoutMs}ms`,
         );
       } else {
-        const ok = await completeTask(task.id, options.workerId, task.attempts);
+        const ok = await completeTask(
+          task.id,
+          options.workerId,
+          task.attempts,
+          effect || undefined,
+        );
         if (!ok) {
           console.warn(`completeTask did not update task ${task.id} (lost lease?)`);
         }
@@ -109,17 +115,19 @@ export async function runWorkerLoop(options: WorkerLoopOptions): Promise<void> {
   }
 }
 
+type TaskRun = () => ReturnType<TaskHandler>;
+
 function runUntilSettled(
   timeoutMs: number,
   markTimeout: () => void,
-  run: () => Promise<void>,
-): Promise<void> {
+  run: TaskRun,
+): ReturnType<TaskRun> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       markTimeout();
     }, timeoutMs);
 
-    let pending: Promise<void>;
+    let pending: ReturnType<TaskRun>;
     try {
       pending = run();
     } catch (err) {
@@ -129,9 +137,9 @@ function runUntilSettled(
     }
 
     pending.then(
-      () => {
+      (effect) => {
         clearTimeout(timer);
-        resolve();
+        resolve(effect);
       },
       (err: unknown) => {
         clearTimeout(timer);

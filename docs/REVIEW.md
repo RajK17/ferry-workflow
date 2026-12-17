@@ -18,18 +18,18 @@ The scheduler is the solid part.
 - `SIGINT` and `SIGTERM` stop new claims, abort the current handler, and release the lease when this worker still owns the attempt (`outcome = 'released'`).
 - An unknown handler name fails the attempt. It does not run as `echo`.
 - `POST /dead-letter/:id/retry` rejects with `parent_not_done` when a parent is not `done` and is not part of the same retry.
-- `send-email` and `chaos-email` write `sent_emails` with `ON CONFLICT DO NOTHING` on `workflowId:taskKey`, so a retry of those two handlers does not insert a second row.
+- `completeTask` writes one `task_effects` row, keyed by `workflowId:taskKey`, in the same transaction as `status = 'done'`. A rejected or rolled back completion writes none. The `sent_emails` row of `send-email` and `chaos-email` commits in that transaction too, so it exists only for a completed task.
 - Claim, completion, failure, and expiry record `task_attempts` in the same statement as the task update.
 
 ## Limitations
 
 ### A handler that ignores abort can still overlap a reclaim
 
-The worker waits for the handler promise and will not complete a row it no longer owns. The reaper does not. After `locked_until`, another worker can claim the task while the first handler is still inside its side effect. `sleep` listens. `send-email` does not: it writes `sent_emails` with no look at the signal. `chaos-email` writes the row before its wait. The unique key stops a second email row. It does not stop the first write.
+The worker waits for the handler promise and will not complete a row it no longer owns. The reaper does not. After `locked_until`, another worker can claim the task while the first handler is still inside its side effect. `sleep` and `chaos-email` listen while they wait. `send-email` does not look at the signal. The completion fence stops a stale worker from writing `task_effects` or `sent_emails`. It does not stop a handler's side effect outside the database.
 
-### Idempotency is opt-in and not tied to completion
+### Effects outside the database can still repeat
 
-The key is computed for every task. Only the two email handlers write it. The insert and `completeTask` are different transactions, so a crash after the insert and before completion is safe for email, and a crash before the insert sends again on the next attempt. Every other handler can repeat its side effect.
+The effect row records that a task completed. It cannot undo or prevent a call to another system. A crash after such a call and before `completeTask` runs the handler again. A real sender has to pass `ctx.idempotencyKey` to a provider that deduplicates on it. Tasks completed before migration 010 have no effect row. A worker still running the old code writes none, and writes `sent_emails` before completion.
 
 ### The API is an open admin port
 
@@ -51,10 +51,9 @@ Dead letter is `task.status = 'failed'` plus the two routes. There is no separat
 
 ## Possible improvements
 
-1. Record idempotency in the same transaction as completion, for every handler. The email table can stay the demo effect.
-2. Make `send-email` observe the abort signal before it writes. Treat a handler that ignores the signal as unable to run, not as a successful race.
-3. Put authentication in front of the API before it is reachable off localhost. Cap tasks per workflow and paginate the dead-letter list.
-4. Keep the worker and reaper alive across a failed query, and wake the reaper sleep on `SIGTERM`.
-5. Let the application register handlers, and accept a start time on create.
+1. Make `send-email` observe the abort signal before it acts. Treat a handler that ignores the signal as unable to run, not as a successful race.
+2. Put authentication in front of the API before it is reachable off localhost. Cap tasks per workflow and paginate the dead-letter list.
+3. Keep the worker and reaper alive across a failed query, and wake the reaper sleep on `SIGTERM`.
+4. Let the application register handlers, and accept a start time on create.
 
 After that, the stretch list is still open: task priorities, OpenTelemetry, Prometheus metrics, and autoscaling workers on queue depth. None of those fix the limitations above.
